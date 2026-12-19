@@ -1,8 +1,6 @@
-FROM python:3
+FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 WORKDIR /usr/src/app
-
-COPY requirements.txt ./
-ENV PYTHONBUFFERED=1
-RUN pip3 install --no-cache-dir -r requirements.txt
-
+ENV PATH="/usr/src/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-cache
 COPY sunjobs.py .

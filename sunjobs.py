@@ -1,108 +1,99 @@
-import requests
 import logging
-from pytz import UTC, timezone
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import requests
 from kubernetes import client, config
-from datetime import datetime, timedelta
-from variables import OPENWEATHERMAP_API_KEY, LATITUDE, LONGITUDE, TIMEZONE, CONTAINER_IMAGE, SUNRISE_COMMAND, SUNSET_COMMAND, OFFSET_MINUTES
+from kubernetes.client.exceptions import ApiException
 
-# Define the base URL for OpenWeatherMap API
-OPENWEATHERMAP_URL = "http://api.openweathermap.org/data/2.5"
+WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
+NAMESPACE = "default"
+logger = logging.getLogger(__name__)
 
-# Define the API endpoint for sunrise and sunset times
-SUNRISE_SUNSET_ENDPOINT = "/weather"
 
-# Kubernetes Job template for the curl command
-JOB_TEMPLATE = {
-    "apiVersion": "batch/v1",
-    "kind": "Job",
-    "metadata": {"name": ""},
-    "spec": {
-        "template": {
-            "spec": {
-                "containers": [
-                    {
-                        "name": "curl-job",
-                        "image": CONTAINER_IMAGE,
-                        "command": [],
-                    }
-                ],
-                "restartPolicy": "OnFailure",
-            }
-        }
-    }
-}
+def configured_jobs(settings):
+    jobs = {}
+    for event in ("sunrise", "sunset"):
+        key = event.upper()
+        command = getattr(settings, f"{key}_COMMAND", None)
+        if command is None or command == []:
+            continue
+        if not isinstance(command, list) or not all(
+            isinstance(arg, str) for arg in command
+        ):
+            raise ValueError(f"{key}_COMMAND must be a list of strings")
+        name = getattr(settings, f"{key}_JOB_NAME", None) or f"{event}-job"
+        if name in jobs or name == "sunjobs":
+            raise ValueError(f"CronJob name already in use: {name}")
+        jobs[name] = (event, command)
+    return jobs
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
-)
-logger = logging.getLogger()
 
-def get_sunrise_sunset_times():
+def get_sun_times(settings):
     params = {
-        "lat": LATITUDE,
-        "lon": LONGITUDE,
-        "appid": OPENWEATHERMAP_API_KEY
+        "lat": settings.LATITUDE,
+        "lon": settings.LONGITUDE,
+        "appid": settings.OPENWEATHERMAP_API_KEY,
     }
-    response = requests.get(f"{OPENWEATHERMAP_URL}{SUNRISE_SUNSET_ENDPOINT}", params=params)
-    data = response.json()
-    sunrise_timestamp = data["sys"]["sunrise"]
-    sunset_timestamp = data["sys"]["sunset"]
-    sunrise_time = datetime.utcfromtimestamp(sunrise_timestamp).replace(tzinfo=UTC).astimezone(timezone(TIMEZONE))
-    sunset_time = datetime.utcfromtimestamp(sunset_timestamp).replace(tzinfo=UTC).astimezone(timezone(TIMEZONE))
-    return sunrise_time, sunset_time
+    try:
+        response = requests.get(WEATHER_URL, params=params, timeout=15)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        # Request exceptions can include the API key in the URL.
+        raise RuntimeError(
+            f"OpenWeatherMap request failed ({type(exc).__name__})"
+        ) from None
+    return response.json()["sys"]
 
-def create_or_update_kubernetes_job(name, schedule_time, sunrise):
-    job = JOB_TEMPLATE.copy()
-    job["metadata"]["name"] = name
-    if sunrise:
-        job["spec"]["template"]["spec"]["containers"][0]["command"] = SUNRISE_COMMAND
-    else:
-        job["spec"]["template"]["spec"]["containers"][0]["command"] = SUNSET_COMMAND
 
-    job_schedule = (schedule_time - timedelta(minutes=OFFSET_MINUTES)).strftime("%M %H * * *")
+def upsert_cron_job(api, name, schedule, timezone, image, command):
+    container = client.V1Container(name="curl-job", image=image, command=command)
+    pod = client.V1PodSpec(containers=[container], restart_policy="OnFailure")
+    job = client.V1JobSpec(template=client.V1PodTemplateSpec(spec=pod))
     cron_job = client.V1CronJob(
         metadata=client.V1ObjectMeta(name=name),
         spec=client.V1CronJobSpec(
-            schedule=job_schedule,
-            job_template=client.V1JobTemplateSpec(
-                spec=client.V1JobSpec(template=job["spec"]["template"])
-            ),
+            schedule=schedule,
+            time_zone=timezone,
+            job_template=client.V1JobTemplateSpec(spec=job),
         ),
     )
-    api_instance = client.BatchV1Api()
-    
     try:
-        existing_cron_job = api_instance.read_namespaced_cron_job(name=name, namespace="default")
-        existing_cron_job.spec.schedule = cron_job.spec.schedule
-        api_instance.delete_namespaced_cron_job(name=name, namespace="default")
-        api_instance.create_namespaced_cron_job(namespace="default", body=cron_job)
-        logger.info(f"{name} job created with cron schedule {job_schedule}")
-    except client.rest.ApiException as e:
-        if e.status == 404:
-            api_instance.create_namespaced_cron_job(namespace="default", body=cron_job)
-            return
-        logger.error(f"Error: {e}")
-        raise Exception("Unable to create cronjob")
+        api.patch_namespaced_cron_job(name=name, namespace=NAMESPACE, body=cron_job)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        api.create_namespaced_cron_job(namespace=NAMESPACE, body=cron_job)
+    logger.info("Scheduled %s at %s (%s)", name, schedule, timezone)
+
 
 def main():
+    import variables as settings
+
+    jobs = configured_jobs(settings)
+    if not jobs:
+        logger.info("No sunrise or sunset commands configured")
+        return
+
+    timezone = ZoneInfo(settings.TIMEZONE)
+    offset = timedelta(minutes=settings.OFFSET_MINUTES)
+    times = get_sun_times(settings)
     try:
         config.load_incluster_config()
     except config.ConfigException:
-        try:
-            config.load_kube_config()
-        except config.ConfigException:
-            raise Exception("Could not configure kubernetes python client")
+        config.load_kube_config()
 
+    api = client.BatchV1Api()
+    for name, (event, command) in jobs.items():
+        trigger = datetime.fromtimestamp(times[event], UTC) - offset
+        schedule = trigger.astimezone(timezone).strftime("%M %H * * *")
+        upsert_cron_job(
+            api, name, schedule, settings.TIMEZONE, settings.CONTAINER_IMAGE, command
+        )
 
-    sunrise_time, sunset_time = get_sunrise_sunset_times()
-    logger.info(f"Retrieved sunrise time: {sunrise_time}")
-    logger.info(f"Retrieved sunset time: {sunset_time}")
-
-    create_or_update_kubernetes_job("sunrise-job", sunrise_time, True)
-    create_or_update_kubernetes_job("sunset-job", sunset_time, False)
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+    )
     main()
-

@@ -1,3 +1,4 @@
 config/
 __pycache__
 variables.py
+.venv/

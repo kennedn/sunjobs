@@ -1,12 +1,12 @@
 # Sunjobs
 
-Run a daily kubernetes cronjob that creates and manages a sunrise and sunset kubernetes cronjob for the day by leveraging OpenWeatherMap's API.
+Run a daily kubernetes cronjob that creates and manages a sunrise kubernetes cronjob, a sunset kubernetes cronjob or both for the day by leveraging OpenWeatherMap's API.
 
 For example, you can use this to make a RESTful call to turn a smart bulb on and off at sunset and sunrise.
 
 # Prerequisites
 
-A kubernetes environment such as microk8s.
+A kubernetes environment such as microk8s with CronJob time zone support and permission to create and patch cronjobs in the default namespace.
 
 # Usage
 
@@ -24,7 +24,7 @@ mkdir config
 vi config/variables.py
 ```
 
-Required variables in variables.py are as follows:
+Variables in variables.py are as follows:
 
 |Variables        |Description|
 |-----------------|------------------------------------------------------------------|
@@ -33,9 +33,13 @@ Required variables in variables.py are as follows:
 |LONGITUDE | Longitude to sample sunrise / sunset times at|
 |TIMEZONE| Timezone to be applied to returned UTC timestamps|
 |CONTAINER_IMAGE | Container image to use for sunrise / sunset commands|
-|SUNRISE_COMMAND | Command to run at sunrise|
-|SUNSET_COMMAND  | Command to run at sunset|
+|SUNRISE_COMMAND | Optional command to run at sunrise|
+|SUNSET_COMMAND  | Optional command to run at sunset|
+|SUNRISE_JOB_NAME | Optional sunrise cronjob name (default: `sunrise-job`)|
+|SUNSET_JOB_NAME | Optional sunset cronjob name (default: `sunset-job`)|
 |OFFSET_MINUTES | Minutes to offset each cron schedule by|
+
+Omit a command or set it to `None` or `[]` to skip that job. Skipping or renaming a job leaves its previous cronjob running.
 
 Example:
 
@@ -65,7 +69,7 @@ OFFSET_MINUTES = 10
 kubectl apply -k .
 ```
 
-#### Optional: Manually trigger the job and ensure sunrise and sunset cronjobs appear
+#### Optional: Manually trigger the job and ensure the configured cronjobs appear
 ```bash 
 kubectl create job --from=cronjob/sunjobs test-sunjobs
 ```
@@ -77,10 +81,8 @@ kubectl logs jobs/test-sunjobs
 output:
 ```bash
 ❯ kubectl logs jobs/test-sunjobs
-2023-10-21 10:49:35,479 - INFO - Retrieved sunrise time: 2023-10-21 07:55:17+01:00
-2023-10-21 10:49:35,479 - INFO - Retrieved sunset time: 2023-10-21 17:59:52+01:00
-2023-10-21 10:49:35,501 - INFO - sunrise-job job created with cron schedule 45 07 * * *
-2023-10-21 10:49:35,531 - INFO - sunset-job job created with cron schedule 49 17 * * * 
+2023-10-21 10:49:35,501 - INFO - Scheduled sunrise-job at 45 07 * * * (Europe/London)
+2023-10-21 10:49:35,531 - INFO - Scheduled sunset-job at 49 17 * * * (Europe/London)
 ```
 
 ```bash

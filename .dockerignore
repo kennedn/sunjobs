@@ -1,0 +1,5 @@
+config/
+.git/
+.venv/
+__pycache__/
+variables.py
